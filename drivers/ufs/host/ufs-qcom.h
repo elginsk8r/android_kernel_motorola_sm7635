@@ -13,6 +13,18 @@
 #include <linux/notifier.h>
 #include <linux/panic_notifier.h>
 #include <ufs/ufshcd.h>
+#if defined(CONFIG_UFSFEATURE)
+#include "vendor/ufsfeature.h"
+#endif
+
+#if defined(CONFIG_UFS31_FEATURE)
+#include "./HID_UFS31/ufsfeature.h"
+#endif
+
+#if defined(CONFIG_SCSI_SKHID)
+#include "ufs-manual-gc.h"
+#endif
+
 #include <ufs/unipro.h>
 
 #define MAX_UFS_QCOM_HOSTS	2
@@ -30,6 +42,22 @@
 #define UFS_HW_VER_STEP_MASK	GENMASK(15, 0)
 
 #define UFS_VENDOR_MICRON	0x12C
+
+#if defined(CONFIG_SCSI_SKHID)
+#define IS_SKHYNIX_DEVICE(mfrid)   (0 == strncasecmp(mfrid,"SKHYNIX",sizeof("SKHYNIX")))
+#define IS_HYNIX_DEVICE(mfrid)   (0 == strncasecmp(mfrid,"HYNIX",sizeof("HYNIX")))
+#define IS_SKHYNIX_UFS(var) (var==UFS_VENDOR_SKHYNIX)
+
+#if defined(CONFIG_SCSI_UFS_HID)
+/* UFSHCD error handling flags */
+enum {
+	UFSHCD_EH_IN_PROGRESS = (1 << 0),		/* ufshcd.c */
+};
+
+#define ufshcd_eh_in_progress(h) \
+        ((h)->eh_flags & UFSHCD_EH_IN_PROGRESS)         /* ufshcd.c */
+#endif
+#endif
 
 #define SLOW 1
 #define FAST 2
@@ -638,6 +666,14 @@ struct ufs_qcom_host {
 
 	bool broken_ahit_wa;
 	unsigned long active_cmds;
+#if defined(CONFIG_SCSI_SKHID)
+	struct work_struct update_sysfs_work;
+	/* manual_gc */
+	struct ufs_manual_gc manual_gc;
+#endif
+#if defined(CONFIG_UFSFEATURE) || defined(CONFIG_UFS31_FEATURE)
+	struct ufsf_feature ufsf;
+#endif
 };
 
 static inline u32
@@ -801,4 +837,12 @@ static inline void ufs_qcom_msi_unlock_descs(struct ufs_hba *hba)
 	mutex_unlock(&hba->dev->msi.data->mutex);
 }
 
+#if defined(CONFIG_UFSFEATURE) || defined(CONFIG_UFS31_FEATURE)
+static inline struct ufsf_feature *ufs_qcom_get_ufsf(struct ufs_hba *hba)
+{
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+
+	return &host->ufsf;
+}
+#endif
 #endif /* UFS_QCOM_H_ */

@@ -4,6 +4,146 @@
 #
 menu "Qualcomm SoC drivers"
 
+config MMI_DEVICE_DTBS
+    depends on ARCH_QCOM
+    default n
+    bool "Motorola Mobility Device DTBs"
+    help
+        Only include Motorola device specific DTBs to limit the number that
+        get built during kernel compilation.
+
+config ARCF_DTB
+	depends on MMI_DEVICE_DTBS
+	default n
+	bool "Motorola Mobility Arcf Device DTB"
+	help
+		Only include Motorola Arcf device specific device tree.
+
+config ARCFOX_DTB
+	depends on MMI_DEVICE_DTBS
+	default n
+	bool "Motorola Mobility Arcfox Device DTB"
+	help
+		Only include Motorola Arcfox device specific device tree.
+
+config EIGER_DTB
+	depends on MMI_DEVICE_DTBS
+	default n
+	bool "Motorola Mobility Eiger Device DTB"
+	help
+		Only include Motorola Eiger device specific device tree.
+
+config MOT_CNSS_KIWI_V2
+	default n
+	bool "enable kiwi_v2 module"
+	help
+	  This is enabling kiwi_v2 module.
+
+config MOT_OIS_AFTER_SALES_SERVICE
+	default n
+	bool "enable OIS_AFTER_SALES_SERVICE"
+	help
+	  This is enabling OIS_AFTER_SALES_SERVICE.
+
+config MOT_OIS_EARLY_UPGRADE_FW
+	default n
+	bool "enable OIS upgrade FW early"
+	help
+	  This is enabling OIS upgrade fw early.
+
+config MOT_OIS_AF_USE_SAME_IC
+	default n
+	bool "enable OIS and AF use same IC"
+	help
+	  This is enabling OIS and AF use same IC.
+
+config MOT_DONGWOON_OIS_AF_DRIFT
+        default n
+        bool "enable OIS_AF_DRIFT"
+        help
+          This is enabling OIS_AF_DRIFT.
+
+config MOT_OIS_DRIVER
+	default n
+	bool "enable OIS driver"
+	help
+	  This is enabling OIS driver.
+
+config MOT_OIS_DW9784_DRIVER
+        default n
+        bool "enable OIS DW9784 driver"
+        help
+          This is enabling OIS DW9784 driver.
+
+config MOT_SENSOR_PRE_POWERUP
+	default n
+	bool "enable power on sensor in advance"
+	help
+	  This is enabling power on sensor in advance.
+
+config MOT_BOOST_CDM_WORKQUEUE_PRIO
+	default n
+	bool "enable boost CDM workqueue priority"
+	help
+	  This is enabling boost CDM workqueue priority.
+
+config CCI_DEBUG_INTF
+	default n
+	bool "enable cci debug"
+	help
+	  This is enabling cci debug tool.
+
+config CAM_SENSOR_PROBE_DEBUG
+	default n
+	bool "enable cam sensor probe debug"
+	help
+	  This is enabling cam sensor probe debug.
+
+config QCOM_PATCH_CSID_ERROR_FIX
+	default n
+	bool "enable qcom patch to fix the CSID error"
+	help
+	  This is enabling qcom patch csid error fix.
+
+config MOT_DRV_CAM_LOG_CLEAN
+	default n
+	bool "enable log clean on camera driver"
+	help
+	  This is enabling mot drv cam log clean.
+
+config AF_NOISE_ELIMINATION
+	default n
+	bool "enable af noise elimination"
+	help
+	  This is enabling af noise elimination.
+
+config MOT_SENSOR_STRICT_PERFRAMECONTROL
+	default n
+	bool "enable sensor strict perframe control"
+	help
+	  This is enabling sensor strict perframe control.
+
+config CTWOV_DTB
+	depends on MMI_DEVICE_DTBS
+	default n
+	bool "Motorola Mobility Device DTB"
+	help
+		Only include Motorola device specific device tree.
+
+config CTWO_DTB
+	depends on MMI_DEVICE_DTBS
+	default n
+	bool "Motorola Mobility Device DTB"
+	help
+		Only include Motorola device specific device tree.
+
+config MARVEL_DTB
+	depends on MMI_DEVICE_DTBS
+	default n
+	bool "Motorola Mobility Device DTB"
+	help
+		Only include Motorola device specific device tree.
+
 config SPS
 	tristate "SPS support"
 	select GENERIC_ALLOCATOR
@@ -785,8 +925,8 @@ config QCOM_WDOG_BITE_EARLY_PANIC
 config QCOM_WATCHDOG_BARK_TIME
 	depends on QCOM_WDT_CORE
 	int "Qualcomm Technologies, Inc. Watchdog bark time in ms"
-	default 11000
-	range 11000 11000
+	default 16000
+	range 11000 22000
 	help
 	  The amount of time, in milliseconds, that should elapse after
 	  a watchdog timer reset before a bark interrupt is sent from the
@@ -1288,6 +1428,12 @@ config QCOM_PANEL_EVENT_NOTIFIER
 	  can use these notifications for power saving or align its operations
 	  with display panel power state.
 
+config DRM_DYNAMIC_REFRESH_RATE
+	tristate "panel refresh rate notifier"
+	depends on DRM
+	help
+	  Enabling this option adds panel refresh rate APIs.
+
 config RENAME_DEVICES
 	tristate "Rename  block and network device names"
 	depends on VIRTIO_BLK
@@ -1325,6 +1471,13 @@ config QCOM_SECURE_HIBERNATION
 	  pages at the kernel.
 	  If not sure, say N.
 
+config MMI_LPM_DBG
+	tristate "MMI LPM subsystem sleep checking debug"
+	default n
+	help
+	  Set MMI_LPM_DBG to
+	  Sending relative uevent to trigger dropbox when necessary.
+
 config QCOM_SC_TCM_MEM
 	tristate "Add SC TCM memory management"
 	select GENERIC_ALLOCATOR
@@ -1333,7 +1486,6 @@ config QCOM_SC_TCM_MEM
 	  in the System Cache(SC). This driver manages the
 	  registered SC TCM memory in granularity of the
 	  PAGE_SIZE bytes.
-
           If not sure, say N.
 
 config QCOM_HIB_SEC_KEY

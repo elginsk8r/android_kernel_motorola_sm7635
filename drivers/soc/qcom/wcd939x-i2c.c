@@ -2,7 +2,6 @@
 /*
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
-
 #include <linux/usb/typec.h>
 #include <linux/usb/ucsi_glink.h>
 #include <linux/soc/qcom/wcd939x-i2c.h>
@@ -25,6 +24,7 @@
 #define MAX_SURGE_TIMER_PERIOD_SEC 20
 #define PM_RUNTIME_RESUME_CNT 8
 #define PM_RUNTIME_RESUME_WAIT_US_MIN  5000
+#define WCD_USBSS_TIMEOUT_PM_RESUME   500
 
 enum {
 	WCD_USBSS_AUDIO_MANUAL,
@@ -100,6 +100,8 @@ static struct kobj_attribute wcd_usbss_standby_enable_attribute =
 static int acquire_runtime_env(struct wcd_usbss_ctxt *priv)
 {
 	int rc = 0, retry = 0;
+	bool suspended = false;
+	int ret = 0;
 
 	mutex_lock(&priv->runtime_env_counter_lock);
 
@@ -135,6 +137,16 @@ static int acquire_runtime_env(struct wcd_usbss_ctxt *priv)
 	}
 
 	mutex_unlock(&priv->runtime_env_counter_lock);
+
+	mutex_lock(&priv->suspend_status_lock);
+	suspended = priv->suspended;
+	mutex_unlock(&priv->suspend_status_lock);
+	if (rc >= 0 && suspended) {
+		ret = wait_for_completion_timeout(&priv->pm_completion,
+                            msecs_to_jiffies(WCD_USBSS_TIMEOUT_PM_RESUME));
+		if (!ret)
+			dev_err(priv->dev, "%s: bus don't resume from pm, rc = %d\n", __func__, ret);
+	}
 
 	return rc;
 }
@@ -742,7 +754,7 @@ static int wcd_usbss_usbc_event_changed(struct notifier_block *nb,
 	if (!dev)
 		return -EINVAL;
 
-	dev_dbg(dev, "%s: USB change event received, supply mode %d, usbc mode %ld, expected %d\n",
+	dev_info(dev, "%s: USB change event received, supply mode %d, usbc mode %ld, expected %d\n",
 			__func__, acc, priv->usbc_mode.counter,
 			TYPEC_ACCESSORY_AUDIO);
 
@@ -783,7 +795,7 @@ static int wcd_usbss_usbc_analog_setup_switches(struct wcd_usbss_ctxt *priv)
 	/* get latest mode again within locked context */
 	mode = atomic_read(&(priv->usbc_mode));
 
-	dev_dbg(dev, "%s: setting GPIOs active = %d cable_status = %d mode = %d\n",
+	dev_info(dev, "%s: setting GPIOs active = %d cable_status = %d mode = %d\n",
 		__func__, mode != TYPEC_ACCESSORY_NONE, priv->cable_status, mode);
 
 	switch (mode) {
@@ -843,32 +855,34 @@ static int wcd_usbss_validate_display_port_settings(struct wcd_usbss_ctxt *priv,
 
 static int wcd_usbss_switch_update_defaults(struct wcd_usbss_ctxt *priv)
 {
+	int rc = 0;
+
 	dev_dbg(priv->dev, "restoring defaults\n");
 	/* Disable all switches */
-	regmap_update_bits(priv->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE, 0x07, 0x00);
+	rc |= regmap_update_bits(priv->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE, 0x07, 0x00);
 	/* Select MG1 for AGND_SWITCHES */
-	regmap_update_bits(priv->regmap, WCD_USBSS_SWITCH_SELECT1, 0x01, 0x00);
+	rc |= regmap_update_bits(priv->regmap, WCD_USBSS_SWITCH_SELECT1, 0x01, 0x00);
 	/* Select GSBU1 and MG1 for MIC_SWITCHES */
-	regmap_update_bits(priv->regmap, WCD_USBSS_SWITCH_SELECT0, 0x03, 0x00);
+	rc |= regmap_update_bits(priv->regmap, WCD_USBSS_SWITCH_SELECT0, 0x03, 0x00);
 	/* Enable OVP_MG1_BIAS PCOMP_DYN_BST_EN */
-	regmap_update_bits(priv->regmap, WCD_USBSS_MG1_BIAS, 0x08, 0x08);
+	rc |= regmap_update_bits(priv->regmap, WCD_USBSS_MG1_BIAS, 0x08, 0x08);
 	/* Enable OVP_MG2_BIAS PCOMP_DYN_BST_EN */
-	regmap_update_bits(priv->regmap, WCD_USBSS_MG2_BIAS, 0x08, 0x08);
-	regmap_update_bits_base(priv->regmap, WCD_USBSS_AUDIO_FSM_START, 0x01,
+	rc |= regmap_update_bits(priv->regmap, WCD_USBSS_MG2_BIAS, 0x08, 0x08);
+	rc |= regmap_update_bits_base(priv->regmap, WCD_USBSS_AUDIO_FSM_START, 0x01,
 			0x01, NULL, false, true);
 	/* Select DN for DNL_SWITHCES and DP for DPR_SWITCHES */
-	regmap_update_bits(priv->regmap, WCD_USBSS_SWITCH_SELECT0, 0x3C, 0x14);
-	regmap_update_bits(priv->regmap, WCD_USBSS_USB_SS_CNTL, 0x07, 0x05); /* Mode5: USB*/
-	regmap_write(priv->regmap, WCD_USBSS_PMP_EN, 0x0);
+	rc |= regmap_update_bits(priv->regmap, WCD_USBSS_SWITCH_SELECT0, 0x3C, 0x14);
+	rc |= regmap_update_bits(priv->regmap, WCD_USBSS_USB_SS_CNTL, 0x07, 0x05); /* Mode5: USB*/
+	rc |= regmap_write(priv->regmap, WCD_USBSS_PMP_EN, 0x0);
 	if (wcd_usbss_ctxt_->version == WCD_USBSS_2_0)
-		regmap_update_bits(wcd_usbss_ctxt_->regmap, WCD_USBSS_PMP_OUT1,
+		rc |= regmap_update_bits(wcd_usbss_ctxt_->regmap, WCD_USBSS_PMP_OUT1,
 				0x40, 0x00);
-	regmap_write(wcd_usbss_ctxt_->regmap, WCD_USBSS_EXT_SW_CTRL_1, 0x00);
-	regmap_write(wcd_usbss_ctxt_->regmap, WCD_USBSS_EXT_LIN_EN, 0x00);
+	rc |= regmap_write(wcd_usbss_ctxt_->regmap, WCD_USBSS_EXT_SW_CTRL_1, 0x00);
+	rc |= regmap_write(wcd_usbss_ctxt_->regmap, WCD_USBSS_EXT_LIN_EN, 0x00);
 
 	/* Once plug-out done, restore to MANUAL mode */
 	audio_fsm_mode = WCD_USBSS_AUDIO_MANUAL;
-	return 0;
+	return rc;
 }
 
 static void wcd_usbss_update_reg_init(struct regmap *regmap)
@@ -1205,12 +1219,12 @@ int wcd_usbss_switch_update(enum wcd_usbss_cable_types ctype,
 				wcd_usbss_dpdm_switch_connect(wcd_usbss_ctxt_, false);
 				wcd_usbss_standby_control_locked(true);
 				wcd_usbss_ctxt_->wcd_standby_status = WCD_USBSS_LPD_USB_MODE_CLEAR;
-				dev_dbg(wcd_usbss_ctxt_->dev, "wcd state transition to %s complete\n",
+				dev_info(wcd_usbss_ctxt_->dev, "wcd state transition to %s complete\n",
 						status_to_str(wcd_usbss_ctxt_->wcd_standby_status));
 			} else {
 				wcd_usbss_dpdm_switch_connect(wcd_usbss_ctxt_, true);
 				wcd_usbss_ctxt_->wcd_standby_status = WCD_USBSS_USB_MODE_SET;
-				dev_dbg(wcd_usbss_ctxt_->dev, "wcd state transition to %s complete\n",
+				dev_info(wcd_usbss_ctxt_->dev, "wcd state transition to %s complete\n",
 						status_to_str(wcd_usbss_ctxt_->wcd_standby_status));
 			}
 		}
@@ -1387,7 +1401,7 @@ int wcd_usbss_switch_update(enum wcd_usbss_cable_types ctype,
 						BIT(WCD_USBSS_HSJ_CONNECT) |
 						BIT(WCD_USBSS_GND_MIC_SWAP_HSJ)))) {
 			wcd_usbss_ctxt_->wcd_standby_status = WCD_USBSS_AUDIO_MODE_SET;
-			dev_dbg(wcd_usbss_ctxt_->dev, "wcd state transition to %s complete\n",
+			dev_info(wcd_usbss_ctxt_->dev, "%s: wcd state transition to %s complete\n", __func__,
 					status_to_str(wcd_usbss_ctxt_->wcd_standby_status));
 		}
 	}
@@ -1546,17 +1560,18 @@ static int wcd_usbss_sdam_handle_events_locked(int req_state)
 
 	switch (req_state) {
 	case WCD_USBSS_LPD_USB_MODE_CLEAR:
-		regmap_update_bits(priv->regmap, WCD_USBSS_PMP_OUT1, 0x20, 0x00);
+		rc |= wcd_usbss_switch_update_defaults(priv);
+		rc |= regmap_update_bits(priv->regmap, WCD_USBSS_PMP_OUT1, 0x20, 0x00);
 		/* Enable D+/D- 1M & 400K PLDN */
-		regmap_update_bits(priv->regmap, WCD_USBSS_BIAS_TOP, 0x20, 0x00);
+		rc |= regmap_update_bits(priv->regmap, WCD_USBSS_BIAS_TOP, 0x20, 0x00);
 
 		/* Enable DP/DN 2K PLDN */
-		regmap_update_bits(priv->regmap, WCD_USBSS_DP_BIAS, 0x01, 0x01);
-		regmap_update_bits(priv->regmap, WCD_USBSS_DN_BIAS, 0x01, 0x01);
+		rc |= regmap_update_bits(priv->regmap, WCD_USBSS_DP_BIAS, 0x01, 0x01);
+		rc |= regmap_update_bits(priv->regmap, WCD_USBSS_DN_BIAS, 0x01, 0x01);
 
 		/* Enable SBU1/2 2K PLDN */
-		regmap_update_bits(priv->regmap, WCD_USBSS_MG1_BIAS, 0x01, 0x01);
-		regmap_update_bits(priv->regmap, WCD_USBSS_MG2_BIAS, 0x01, 0x01);
+		rc |= regmap_update_bits(priv->regmap, WCD_USBSS_MG1_BIAS, 0x01, 0x01);
+		rc |= regmap_update_bits(priv->regmap, WCD_USBSS_MG2_BIAS, 0x01, 0x01);
 		/* Disconnect D+/D- switch */
 		wcd_usbss_dpdm_switch_update_from_handler(false, false);
 
@@ -1566,16 +1581,16 @@ static int wcd_usbss_sdam_handle_events_locked(int req_state)
 	case WCD_USBSS_LPD_MODE_SET:
 		fallthrough;
 	case WCD_USBSS_LPD_USB_MODE_SET:
-		regmap_update_bits(priv->regmap, WCD_USBSS_PMP_OUT1, 0x20, 0x20);
+		rc |= regmap_update_bits(priv->regmap, WCD_USBSS_PMP_OUT1, 0x20, 0x20);
 		/* Disable D+/D- 1M & 400K PLDN */
-		regmap_update_bits(priv->regmap, WCD_USBSS_BIAS_TOP, 0x20, 0x20);
+		rc |= regmap_update_bits(priv->regmap, WCD_USBSS_BIAS_TOP, 0x20, 0x20);
 		/* Disable DP/DN 2K PLDN */
-		regmap_update_bits(priv->regmap, WCD_USBSS_DP_BIAS, 0x01, 0x00);
-		regmap_update_bits(priv->regmap, WCD_USBSS_DN_BIAS, 0x01, 0x00);
+		rc |= regmap_update_bits(priv->regmap, WCD_USBSS_DP_BIAS, 0x01, 0x00);
+		rc |= regmap_update_bits(priv->regmap, WCD_USBSS_DN_BIAS, 0x01, 0x00);
 
 		/* Disable SBU1/2 2K PLDN */
-		regmap_update_bits(priv->regmap, WCD_USBSS_MG1_BIAS, 0x01, 0x00);
-		regmap_update_bits(priv->regmap, WCD_USBSS_MG2_BIAS, 0x01, 0x00);
+		rc |= regmap_update_bits(priv->regmap, WCD_USBSS_MG1_BIAS, 0x01, 0x00);
+		rc |= regmap_update_bits(priv->regmap, WCD_USBSS_MG2_BIAS, 0x01, 0x00);
 		/* USB Mode : Connect D+/D- switch */
 		wcd_usbss_dpdm_switch_connect(priv, true);
 
@@ -1583,16 +1598,16 @@ static int wcd_usbss_sdam_handle_events_locked(int req_state)
 		wcd_usbss_standby_control_locked(false);
 		break;
 	case WCD_USBSS_USB_MODE_SET:
-		regmap_update_bits(priv->regmap, WCD_USBSS_PMP_OUT1, 0x20, 0x00);
+		rc |= regmap_update_bits(priv->regmap, WCD_USBSS_PMP_OUT1, 0x20, 0x00);
 		/* Enable D+/D- 1M & 400K PLDN */
-		regmap_update_bits(priv->regmap, WCD_USBSS_BIAS_TOP, 0x20, 0x00);
+		rc |= regmap_update_bits(priv->regmap, WCD_USBSS_BIAS_TOP, 0x20, 0x00);
 		/* Enable DP/DN 2K PLDN */
-		regmap_update_bits(priv->regmap, WCD_USBSS_DP_BIAS, 0x01, 0x01);
-		regmap_update_bits(priv->regmap, WCD_USBSS_DN_BIAS, 0x01, 0x01);
+		rc |= regmap_update_bits(priv->regmap, WCD_USBSS_DP_BIAS, 0x01, 0x01);
+		rc |= regmap_update_bits(priv->regmap, WCD_USBSS_DN_BIAS, 0x01, 0x01);
 
 		/* Enable SBU1/2 2K PLDN */
-		regmap_update_bits(priv->regmap, WCD_USBSS_MG1_BIAS, 0x01, 0x01);
-		regmap_update_bits(priv->regmap, WCD_USBSS_MG2_BIAS, 0x01, 0x01);
+		rc |= regmap_update_bits(priv->regmap, WCD_USBSS_MG1_BIAS, 0x01, 0x01);
+		rc |= regmap_update_bits(priv->regmap, WCD_USBSS_MG2_BIAS, 0x01, 0x01);
 
 		/* Connect D+/D- switch */
 		wcd_usbss_dpdm_switch_connect(priv, true);
@@ -1614,6 +1629,7 @@ static irqreturn_t wcd_usbss_sdam_notifier_handler(int irq, void *data)
 {
 	struct wcd_usbss_ctxt *priv = data;
 	u8 *buf;
+	u8 mode;
 	size_t len = 0;
 	int rc = 0;
 
@@ -1623,6 +1639,7 @@ static irqreturn_t wcd_usbss_sdam_notifier_handler(int irq, void *data)
 		dev_err(priv->dev, "nvmem cell read failed, rc:%d\n", rc);
 		return rc;
 	}
+	mode = buf[0];
 	buf[0] &= 0x3;
 	dev_dbg(priv->dev, "sdam notifier request:%d\n", buf[0]);
 
@@ -1657,12 +1674,19 @@ static irqreturn_t wcd_usbss_sdam_notifier_handler(int irq, void *data)
 	rc = wcd_usbss_sdam_handle_events_locked(buf[0]);
 	if (rc == 0) {
 		priv->wcd_standby_status = buf[0];
-		dev_dbg(priv->dev, "wcd state transition to %s complete\n",
+		dev_info(priv->dev, "%s: wcd state transition to %s complete\n", __func__,
 				status_to_str(priv->wcd_standby_status));
 	}
 release_runtime:
 	release_runtime_env(wcd_usbss_ctxt_);
 unlock_mutex:
+	if (rc == 0) {
+		dev_info(priv->dev, "%s: write wcd mode=0x%x\n", __func__, mode);
+		mode |= (buf[0] | (buf[0] << 4));
+		rc = nvmem_cell_write(priv->nvmem_cell, &mode, 1);
+		if (rc != 1)
+			dev_err(priv->dev, "nvmem cell write failed, rc:%d\n", rc);
+	}
 	mutex_unlock(&wcd_usbss_ctxt_->switch_update_lock);
 	kfree(buf);
 	return IRQ_HANDLED;
@@ -1718,6 +1742,7 @@ static int wcd_usbss_probe(struct i2c_client *i2c)
 	mutex_init(&priv->io_lock);
 	mutex_init(&priv->switch_update_lock);
 	mutex_init(&priv->runtime_env_counter_lock);
+	mutex_init(&priv->suspend_status_lock);
 	i2c_set_clientdata(i2c, priv);
 
 	pm_runtime_enable(dev);
@@ -1824,6 +1849,7 @@ static int wcd_usbss_probe(struct i2c_client *i2c)
 		wcd_usbss_enable_surge_kthread();
 	}
 
+	init_completion(&wcd_usbss_ctxt_->pm_completion);
 	release_runtime_env(wcd_usbss_ctxt_);
 	dev_info(priv->dev, "Probe completed!\n");
 	return 0;
@@ -1855,6 +1881,7 @@ static void wcd_usbss_remove(struct i2c_client *i2c)
 	mutex_destroy(&priv->notification_lock);
 	mutex_destroy(&priv->io_lock);
 	mutex_destroy(&priv->switch_update_lock);
+	mutex_destroy(&priv->suspend_status_lock);
 	if (error >= 0)
 		pm_runtime_put_sync(priv->dev);
 	pm_runtime_dont_use_autosuspend(priv->dev);
@@ -1895,6 +1922,7 @@ static int wcd_usbss_pm_suspend(struct device *dev)
 	mutex_lock(&wcd_usbss_ctxt_->switch_update_lock);
 	wcd_usbss_ctxt_->suspended = true;
 	mutex_unlock(&wcd_usbss_ctxt_->switch_update_lock);
+	reinit_completion(&wcd_usbss_ctxt_->pm_completion);
 
 	dev_dbg(wcd_usbss_ctxt_->dev, "wcd usbss pm suspended");
 	return 0;
@@ -1920,6 +1948,7 @@ static int wcd_usbss_pm_resume(struct device *dev)
 	}
 	wcd_usbss_ctxt_->suspended = false;
 	mutex_unlock(&wcd_usbss_ctxt_->switch_update_lock);
+	complete(&wcd_usbss_ctxt_->pm_completion);
 
 	dev_dbg(wcd_usbss_ctxt_->dev, "wcd usbss pm resume completed");
 	return 0;

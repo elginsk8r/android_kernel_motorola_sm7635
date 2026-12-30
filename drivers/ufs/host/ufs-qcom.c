@@ -33,6 +33,10 @@
 #endif
 #include <linux/nvmem-consumer.h>
 
+// #if defined(CONFIG_UFSFEATURE)
+#include "../core/ufshcd-priv.h"
+// #endif
+
 #include <ufs/ufshcd.h>
 #include "ufshcd-pltfrm.h"
 #include <ufs/unipro.h>
@@ -92,6 +96,10 @@ enum {
 	UFS_QCOM_SYSFS_S2R,
 	UFS_QCOM_SYSFS_DEEPSLEEP,
 };
+
+#if defined(CONFIG_SCSI_SKHID)
+int storage_mfrid = 0;
+#endif
 
 static char android_boot_dev[ANDROID_BOOT_DEV_MAX];
 
@@ -184,6 +192,12 @@ static bool override_ber_duration;
 static int ber_threshold = UFS_QCOM_BER_TH_DEF_G1_G4;
 static int ber_mon_dur_ms = UFS_QCOM_BER_DUR_DEF_MS;
 
+static bool crash_on_err;
+static unsigned long link_startup_life_time = 0;
+static bool link_failed_recovery = true;
+
+#define LINK_RECOVERY_TIMEOUT 100000 //100000ms
+
 static struct ufs_qcom_ber_table ber_table[] = {
 	[UFS_HS_DONT_CHANGE] = {UFS_QCOM_BER_MODE_G1_G4, UFS_QCOM_BER_TH_DEF_G1_G4},
 	[UFS_HS_G1] = {UFS_QCOM_BER_MODE_G1_G4, UFS_QCOM_BER_TH_DEF_G1_G4},
@@ -195,6 +209,12 @@ static struct ufs_qcom_ber_table ber_table[] = {
 
 module_param(crash_on_ber, bool, 0644);
 MODULE_PARM_DESC(crash_on_ber, "Crash if PHY BER exceeds threshold. the default value is false");
+
+module_param(crash_on_err, bool, 0644);
+MODULE_PARM_DESC(crash_on_err, "BugON if crash . the default value is false");
+
+module_param(link_failed_recovery, bool, 0644);
+MODULE_PARM_DESC(link_failed_recovery, "BugON if link startup failed 3 times, the default is true");
 
 static const struct kernel_param_ops ber_threshold_ops = {
 	.set = ufs_qcom_ber_threshold_set,
@@ -412,6 +432,36 @@ static inline void cancel_dwork_unvote_cpufreq(struct ufs_hba *hba)
 	}
 }
 
+#if defined(CONFIG_SCSI_SKHID)
+static int get_storage_info(struct ufs_hba *hba)
+{
+	int ret = 0;
+	struct property *p;
+	struct device_node *n;
+
+	storage_mfrid = 0;
+	n = of_find_node_by_path("/chosen/mmi,storage");
+	if (n == NULL) {
+		ret = 1;
+		goto err;
+	}
+
+	for_each_property_of_node(n, p) {
+		if (!strcmp(p->name, "manufacturer") && p->value)
+			//strlcpy(storage_mfrid, (char *)p->value, sizeof(storage_mfrid));
+			if(IS_SKHYNIX_DEVICE(p->value) || IS_HYNIX_DEVICE(p->value)) {
+				storage_mfrid = UFS_VENDOR_SKHYNIX;
+			}
+	}
+
+	of_node_put(n);
+
+	dev_info(hba->dev, "manufacturer parsed from choosen is 0x%x\n", storage_mfrid);
+err:
+	return ret;
+}
+#endif
+
 static int ufs_qcom_get_pwr_dev_param(struct ufs_qcom_dev_params *qcom_param,
 				      struct ufs_pa_layer_attr *dev_max,
 				      struct ufs_pa_layer_attr *agreed_pwr)
@@ -494,6 +544,48 @@ static int ufs_qcom_get_pwr_dev_param(struct ufs_qcom_dev_params *qcom_param,
 	agreed_pwr->hs_rate = qcom_param->hs_rate;
 	return 0;
 }
+
+#if defined(CONFIG_UFSFEATURE)
+static void ufs_vh_prep_fn(void *data, struct ufs_hba *hba,
+			struct request *rq, struct ufshcd_lrb *lrbp, int *err)
+{
+	ufsf_change_lun(ufs_qcom_get_ufsf(hba), lrbp);
+	*err = ufsf_prep_fn(ufs_qcom_get_ufsf(hba), lrbp);
+}
+
+static void ufs_vh_compl_command(void *data, struct ufs_hba *hba,
+			struct ufshcd_lrb *lrbp)
+{
+	struct utp_upiu_header *header = &lrbp->ucd_rsp_ptr->header;
+	struct scsi_cmnd *cmd = lrbp->cmd;
+	int scsi_status, result, ocs;
+
+	if (!cmd)
+		return;
+
+	ocs = le32_to_cpu(lrbp->utr_descriptor_ptr->header.dword_2) & MASK_OCS;
+	if (ocs != OCS_SUCCESS)
+		return;
+
+	result = be32_to_cpu(header->dword_0) >> 24;
+	if (result != UPIU_TRANSACTION_RESPONSE)
+		return;
+
+	scsi_status = be32_to_cpu(header->dword_1) & MASK_SCSI_STATUS;
+	if (scsi_status != SAM_STAT_GOOD)
+		return;
+
+	ufsf_upiu_check_for_ccd(lrbp);
+}
+
+static void ufs_vh_update_sdev(void *data, struct scsi_device *sdev)
+{
+	struct ufs_hba *hba = shost_priv(sdev->host);
+	struct ufsf_feature *ufsf = ufs_qcom_get_ufsf(hba);
+
+	ufsf_slave_configure(ufsf, sdev);
+}
+#endif
 
 static struct ufs_qcom_host *rcdev_to_ufs_host(struct reset_controller_dev *rcd)
 {
@@ -1395,8 +1487,16 @@ static int ufs_qcom_link_startup_notify(struct ufs_hba *hba,
 		if (ufs_qcom_cap_qunipro(host)) {
 			err = ufs_qcom_set_dme_vs_core_clk_ctrl_max_freq_mode(
 				hba);
-			if (err)
+			if (err) {
+				// it is called by host_reset_restore.when boot up, if link startup failed 3 times, bug_on.
+				if (link_failed_recovery && time_before(jiffies, link_startup_life_time )
+					&& hba->ufs_stats.event[UFS_EVT_LINK_STARTUP_FAIL].cnt > 2) {
+					printk(KERN_ERR "dme link startup failed 3 time when boot up..\n ");
+					BUG_ON(1);
+				}
+
 				goto out;
+			}
 		}
 
 		err = ufs_qcom_enable_hw_clk_gating(hba);
@@ -1789,8 +1889,27 @@ static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	int err = 0;
 
-	if (status == PRE_CHANGE)
+	if (status == PRE_CHANGE) {
+#if defined(CONFIG_UFSFEATURE)
+#if defined(CONFIG_SCSI_SKHID)
+	if (!IS_SKHYNIX_UFS(storage_mfrid))
+		ufsf_suspend(ufs_qcom_get_ufsf(hba));
+#else
+	ufsf_suspend(ufs_qcom_get_ufsf(hba));
+#endif
+
+#endif
+
+#if defined(CONFIG_UFS31_FEATURE)
+	if (!IS_SKHYNIX_UFS(storage_mfrid)) {
+		err = ufsf_suspend(ufs_qcom_get_ufsf(hba), pm_op == UFS_SYSTEM_PM);
+		if (err)
+			return err;
+	}
+#endif
+
 		return 0;
+	}
 
 	/*
 	 * If UniPro link is not active or OFF, PHY ref_clk, main PHY analog
@@ -1828,6 +1947,16 @@ static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	unsigned long flags;
 	int err;
+#if defined(CONFIG_UFSFEATURE) || defined(CONFIG_UFS31_FEATURE)
+	struct ufsf_feature *ufsf = ufs_qcom_get_ufsf(hba);
+#if defined(CONFIG_SCSI_SKHID)
+	if (!IS_SKHYNIX_UFS(storage_mfrid))
+		schedule_work(&ufsf->resume_work);
+#else
+	schedule_work(&ufsf->resume_work);
+#endif
+
+#endif
 
 	if (host->vddp_ref_clk && (hba->rpm_lvl > UFS_PM_LVL_3 ||
 				   hba->spm_lvl > UFS_PM_LVL_3))
@@ -2179,7 +2308,7 @@ static void ufs_qcom_enable_crash_on_err(struct ufs_hba *hba)
 	if (!np)
 		return;
 	host->crash_on_err =
-		of_property_read_bool(np, "qcom,enable_crash_on_err");
+		of_property_read_bool(np, "qcom,enable_crash_on_err") || crash_on_err;
 }
 
 static int ufs_qcom_bus_register(struct ufs_qcom_host *host)
@@ -2317,6 +2446,15 @@ struct ufs_qcom_dev_params ufs_qcom_cap;
 		pr_err("%s: incoming dev_req_params is NULL\n", __func__);
 		ret = -EINVAL;
 		goto out;
+	}
+
+	if (link_failed_recovery && link_startup_life_time == 0) {
+		link_startup_life_time = jiffies + msecs_to_jiffies(LINK_RECOVERY_TIMEOUT);
+		dev_err(hba->dev, "init link_startup_life_time jiffies 0x%x (0x%x)\n", jiffies,link_startup_life_time);
+	}
+	if (link_failed_recovery && time_after(jiffies, link_startup_life_time )){
+		link_failed_recovery = false;
+		dev_err(hba->dev, "disable link_failed_recovery\n");
 	}
 
 	switch (status) {
@@ -2581,6 +2719,266 @@ static u32 ufs_qcom_get_ufs_hci_version(struct ufs_hba *hba)
 		return ufshci_version(2, 0);
 }
 
+#if defined(CONFIG_UFSFEATURE)
+/**
+ * ufs_qcom_query_ioctl - perform user read queries
+ * @hba: per-adapter instance
+ * @lun: used for lun specific queries
+ * @buffer: user space buffer for reading and submitting query data and params
+ * @return: 0 for success negative error code otherwise
+ *
+ * Expected/Submitted buffer structure is struct ufs_ioctl_query_data.
+ * It will read the opcode, idn and buf_length parameters, and, put the
+ * response in the buffer field while updating the used size in buf_length.
+ */
+static int
+ufs_qcom_query_ioctl(struct ufs_hba *hba, u8 lun, void __user *buffer)
+{
+	struct ufs_ioctl_query_data *ioctl_data;
+	int err = 0;
+	int length = 0;
+	void *data_ptr;
+	bool flag;
+	u32 att;
+	u8 index;
+	u8 *desc = NULL;
+
+	ioctl_data = kzalloc(sizeof(*ioctl_data), GFP_KERNEL);
+	if (!ioctl_data) {
+		err = -ENOMEM;
+		goto out;
+	}
+
+	/* extract params from user buffer */
+	err = copy_from_user(ioctl_data, buffer,
+			     sizeof(struct ufs_ioctl_query_data));
+	if (err) {
+		dev_err(hba->dev,
+			"%s: Failed copying buffer from user, err %d\n",
+			__func__, err);
+		goto out_release_mem;
+	}
+
+#if defined(CONFIG_UFSFEATURE)
+	if (ufsf_check_query(ioctl_data->opcode)) {
+		err = ufsf_query_ioctl(ufs_qcom_get_ufsf(hba), lun, buffer,
+				       ioctl_data);
+		goto out_release_mem;
+	}
+#endif
+
+	/* verify legal parameters & send query */
+	switch (ioctl_data->opcode) {
+	case UPIU_QUERY_OPCODE_READ_DESC:
+		switch (ioctl_data->idn) {
+		case QUERY_DESC_IDN_DEVICE:
+		case QUERY_DESC_IDN_CONFIGURATION:
+		case QUERY_DESC_IDN_INTERCONNECT:
+		case QUERY_DESC_IDN_GEOMETRY:
+		case QUERY_DESC_IDN_POWER:
+			index = 0;
+			break;
+		case QUERY_DESC_IDN_UNIT:
+			if (!ufs_is_valid_unit_desc_lun(&hba->dev_info, lun)) {
+				dev_err(hba->dev,
+					"%s: No unit descriptor for lun 0x%x\n",
+					__func__, lun);
+				err = -EINVAL;
+				goto out_release_mem;
+			}
+			index = lun;
+			break;
+		default:
+			goto out_einval;
+		}
+		length = min_t(int, QUERY_DESC_MAX_SIZE,
+			       ioctl_data->buf_size);
+		desc = kzalloc(length, GFP_KERNEL);
+		if (!desc) {
+			dev_err(hba->dev, "%s: Failed allocating %d bytes\n",
+				__func__, length);
+			err = -ENOMEM;
+			goto out_release_mem;
+		}
+		err = ufshcd_query_descriptor_retry(hba, ioctl_data->opcode,
+						    ioctl_data->idn, index, 0,
+						    desc, &length);
+		break;
+	case UPIU_QUERY_OPCODE_READ_ATTR:
+		switch (ioctl_data->idn) {
+		case QUERY_ATTR_IDN_BOOT_LU_EN:
+		case QUERY_ATTR_IDN_POWER_MODE:
+		case QUERY_ATTR_IDN_ACTIVE_ICC_LVL:
+		case QUERY_ATTR_IDN_OOO_DATA_EN:
+		case QUERY_ATTR_IDN_BKOPS_STATUS:
+		case QUERY_ATTR_IDN_PURGE_STATUS:
+		case QUERY_ATTR_IDN_MAX_DATA_IN:
+		case QUERY_ATTR_IDN_MAX_DATA_OUT:
+		case QUERY_ATTR_IDN_REF_CLK_FREQ:
+		case QUERY_ATTR_IDN_CONF_DESC_LOCK:
+		case QUERY_ATTR_IDN_MAX_NUM_OF_RTT:
+		case QUERY_ATTR_IDN_EE_CONTROL:
+		case QUERY_ATTR_IDN_EE_STATUS:
+		case QUERY_ATTR_IDN_SECONDS_PASSED:
+			index = 0;
+			break;
+		case QUERY_ATTR_IDN_DYN_CAP_NEEDED:
+		case QUERY_ATTR_IDN_CORR_PRG_BLK_NUM:
+			index = lun;
+			break;
+		default:
+			goto out_einval;
+		}
+		err = ufshcd_query_attr(hba, ioctl_data->opcode,
+					ioctl_data->idn, index, 0, &att);
+		break;
+
+	case UPIU_QUERY_OPCODE_WRITE_ATTR:
+		err = copy_from_user(&att,
+				     buffer +
+				     sizeof(struct ufs_ioctl_query_data),
+				     sizeof(u32));
+		if (err) {
+			dev_err(hba->dev,
+				"%s: Failed copying buffer from user, err %d\n",
+				__func__, err);
+			goto out_release_mem;
+		}
+
+		switch (ioctl_data->idn) {
+		case QUERY_ATTR_IDN_BOOT_LU_EN:
+			index = 0;
+			if (!att) {
+				dev_err(hba->dev,
+					"%s: Illegal ufs query ioctl data, opcode 0x%x, idn 0x%x, att 0x%x\n",
+					__func__, ioctl_data->opcode,
+					(unsigned int)ioctl_data->idn, att);
+				err = -EINVAL;
+				goto out_release_mem;
+			}
+			break;
+		default:
+			goto out_einval;
+		}
+		err = ufshcd_query_attr(hba, ioctl_data->opcode,
+					ioctl_data->idn, index, 0, &att);
+		break;
+
+	case UPIU_QUERY_OPCODE_READ_FLAG:
+		switch (ioctl_data->idn) {
+		case QUERY_FLAG_IDN_FDEVICEINIT:
+		case QUERY_FLAG_IDN_PERMANENT_WPE:
+		case QUERY_FLAG_IDN_PWR_ON_WPE:
+		case QUERY_FLAG_IDN_BKOPS_EN:
+		case QUERY_FLAG_IDN_PURGE_ENABLE:
+		case QUERY_FLAG_IDN_FPHYRESOURCEREMOVAL:
+		case QUERY_FLAG_IDN_BUSY_RTC:
+			break;
+		default:
+			goto out_einval;
+		}
+		err = ufshcd_query_flag(hba, ioctl_data->opcode,
+					ioctl_data->idn, 0, &flag);
+		break;
+	default:
+		goto out_einval;
+	}
+
+	if (err) {
+		dev_err(hba->dev, "%s: Query for idn %d failed\n", __func__,
+			ioctl_data->idn);
+		goto out_release_mem;
+	}
+
+	/*
+	 * copy response data
+	 * As we might end up reading less data than what is specified in
+	 * "ioctl_data->buf_size". So we are updating "ioctl_data->
+	 * buf_size" to what exactly we have read.
+	 */
+	switch (ioctl_data->opcode) {
+	case UPIU_QUERY_OPCODE_READ_DESC:
+		ioctl_data->buf_size = min_t(int, ioctl_data->buf_size, length);
+		data_ptr = desc;
+		break;
+	case UPIU_QUERY_OPCODE_READ_ATTR:
+		ioctl_data->buf_size = sizeof(u32);
+		data_ptr = &att;
+		break;
+	case UPIU_QUERY_OPCODE_READ_FLAG:
+		ioctl_data->buf_size = 1;
+		data_ptr = &flag;
+		break;
+	case UPIU_QUERY_OPCODE_WRITE_ATTR:
+		goto out_release_mem;
+	default:
+		goto out_einval;
+	}
+
+	/* copy to user */
+	err = copy_to_user(buffer, ioctl_data,
+			   sizeof(struct ufs_ioctl_query_data));
+	if (err)
+		dev_err(hba->dev, "%s: Failed copying back to user.\n",
+			__func__);
+	err = copy_to_user(buffer + sizeof(struct ufs_ioctl_query_data),
+			   data_ptr, ioctl_data->buf_size);
+	if (err)
+		dev_err(hba->dev, "%s: err %d copying back to user.\n",
+			__func__, err);
+	goto out_release_mem;
+
+out_einval:
+	dev_err(hba->dev,
+		"%s: illegal ufs query ioctl data, opcode 0x%x, idn 0x%x\n",
+		__func__, ioctl_data->opcode, (unsigned int)ioctl_data->idn);
+	err = -EINVAL;
+out_release_mem:
+	kfree(ioctl_data);
+	kfree(desc);
+out:
+	return err;
+}
+
+/**
+ * ufs_qcom_ioctl - ufs ioctl callback registered in scsi_host
+ * @dev: scsi device required for per LUN queries
+ * @cmd: command opcode
+ * @buffer: user space buffer for transferring data
+ *
+ * Supported commands:
+ * UFS_IOCTL_QUERY
+ */
+static int
+ufs_qcom_ioctl(struct scsi_device *dev, unsigned int cmd, void __user *buffer)
+{
+	struct ufs_hba *hba = shost_priv(dev->host);
+	int err = 0;
+
+	BUG_ON(!hba);
+	if (!buffer) {
+		dev_err(hba->dev, "%s: User buffer is NULL!\n", __func__);
+		return -EINVAL;
+	}
+
+	switch (cmd) {
+	case UFS_IOCTL_QUERY:
+		ufshcd_rpm_get_sync(hba);
+		err = ufs_qcom_query_ioctl(hba,
+					   ufshcd_scsi_to_upiu_lun(dev->lun),
+					   buffer);
+		ufshcd_rpm_put_sync(hba);
+		break;
+	default:
+		err = -ENOIOCTLCMD;
+		dev_err(hba->dev, "%s: Unsupported ioctl cmd %d\n", __func__,
+			cmd);
+		break;
+	}
+
+	return err;
+}
+#endif
 /**
  * ufs_qcom_advertise_quirks - advertise the known QCOM UFS controller quirks
  * @hba: host controller instance
@@ -3929,6 +4327,16 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 		/* Failure is non-fatal */
 		dev_warn(dev, "%s: failed to configure the testbus %d\n",
 				__func__, err);
+#if defined(CONFIG_UFSFEATURE)
+	/* Provide SCSI host ioctl API */
+	hba->host->hostt->ioctl = (int (*)(struct scsi_device *, unsigned int,
+				   void __user *))ufs_qcom_ioctl;
+#ifdef CONFIG_COMPAT
+	hba->host->hostt->compat_ioctl = (int (*)(struct scsi_device *,
+					  unsigned int,
+					  void __user *))ufs_qcom_ioctl;
+#endif
+#endif
 
 	ufs_qcom_init_sysfs(hba);
 
@@ -3956,6 +4364,18 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	ufs_qcom_qos_init(hba);
 	ufs_qcom_parse_irq_affinity(hba);
 	ufs_qcom_ber_mon_init(hba);
+
+#if defined(CONFIG_SCSI_SKHID)
+	get_storage_info(hba);
+
+	if (IS_SKHYNIX_UFS(storage_mfrid)){
+		err = pixel_init(hba);
+		if (err) {
+			return err;
+		}
+		pixel_init_manual_gc(hba);
+	}
+#endif
 	host->ufs_ipc_log_ctx = ipc_log_context_create(UFS_QCOM_MAX_LOG_SZ,
 							"ufs-qcom", 0);
 	if (!host->ufs_ipc_log_ctx)
@@ -4416,6 +4836,9 @@ static void ufs_qcom_event_notify(struct ufs_hba *hba,
 	struct phy *phy = host->generic_phy;
 	bool ber_th_exceeded = false;
 
+#if defined(CONFIG_UFS31_FEATURE)
+	ufsf_event_notify(hba, evt, *(u32 *)data);
+#endif
 	switch (evt) {
 	case UFS_EVT_PA_ERR:
 		ber_th_exceeded = ufs_qcom_update_ber_event(host, *(u32 *)data,
@@ -4436,6 +4859,16 @@ static void ufs_qcom_event_notify(struct ufs_hba *hba,
 			dev_warn_ratelimited(hba->dev, "Warning: UFS BER exceeds threshold !!!\n");
 
 		break;
+#if defined(CONFIG_UFSFEATURE)
+	case UFS_EVT_WL_SUSP_ERR:
+#if defined(CONFIG_SCSI_SKHID)
+	if (!IS_SKHYNIX_UFS(storage_mfrid))
+		ufsf_resume(ufs_qcom_get_ufsf(hba), true);
+#else
+	ufsf_resume(ufs_qcom_get_ufsf(hba), true);
+#endif
+		break;
+#endif
 	default:
 		break;
 	}
@@ -5010,6 +5443,15 @@ static int ufs_qcom_device_reset(struct ufs_hba *hba)
 		dev_warn(hba->dev, "%s: host reset returned %d\n",
 				 __func__, ret);
 
+#if defined(CONFIG_UFSFEATURE) || defined(CONFIG_UFS31_FEATURE)
+#if defined(CONFIG_SCSI_SKHID)
+	if (!IS_SKHYNIX_UFS(storage_mfrid))
+		ufsf_reset_host(ufs_qcom_get_ufsf(hba));
+#else
+	ufsf_reset_host(ufs_qcom_get_ufsf(hba));
+#endif
+
+#endif
 	/* reset gpio is optional */
 	if (!host->device_reset)
 		return -EOPNOTSUPP;
@@ -5078,7 +5520,8 @@ static struct ufs_dev_quirk ufs_qcom_dev_fixups[] = {
 	  .quirk = UFS_DEVICE_QUIRK_DELAY_BEFORE_LPM },
 	{ .wmanufacturerid = UFS_VENDOR_SKHYNIX,
 	  .model = UFS_ANY_MODEL,
-	  .quirk = UFS_DEVICE_QUIRK_DELAY_BEFORE_LPM },
+	  .quirk = UFS_DEVICE_QUIRK_DELAY_BEFORE_LPM |
+			UFS_DEVICE_QUIRK_PA_TX_DEEMPHASIS_TUNING },
 	{ .wmanufacturerid = UFS_VENDOR_WDC,
 	  .model = UFS_ANY_MODEL,
 	  .quirk = UFS_DEVICE_QUIRK_HOST_PA_TACTIVATE },
@@ -5091,6 +5534,20 @@ static struct ufs_dev_quirk ufs_qcom_dev_fixups[] = {
 static void ufs_qcom_fixup_dev_quirks(struct ufs_hba *hba)
 {
 	ufshcd_fixup_dev_quirks(hba, ufs_qcom_dev_fixups);
+#if defined(CONFIG_UFSFEATURE)
+#if defined(CONFIG_SCSI_SKHID)
+	if (!IS_SKHYNIX_UFS(storage_mfrid))
+		ufsf_set_init_state(hba);
+#else
+	ufsf_set_init_state(hba);
+#endif
+
+#endif
+
+#if defined(CONFIG_UFS31_FEATURE)
+	if (!IS_SKHYNIX_UFS(storage_mfrid))
+		ufsf_set_init(hba);
+#endif
 }
 
 /* Resources */
@@ -5351,7 +5808,22 @@ static const struct ufs_hba_variant_ops ufs_hba_qcom_vops = {
 	.op_runtime_config	= ufs_qcom_op_runtime_config,
 	.get_outstanding_cqs	= ufs_qcom_get_outstanding_cqs,
 	.config_esi		= ufs_qcom_config_esi,
+
 };
+
+#if defined(CONFIG_UFSFEATURE)
+static void ufs_samsung_register_hooks(void)
+{
+#if defined(CONFIG_SCSI_SKHID)
+	if (IS_SKHYNIX_UFS(storage_mfrid)) {
+		return;
+	}
+#endif
+	register_trace_android_vh_ufs_prepare_command(ufs_vh_prep_fn, NULL);
+	register_trace_android_vh_ufs_compl_command(ufs_vh_compl_command, NULL);
+	register_trace_android_vh_ufs_update_sdev(ufs_vh_update_sdev, NULL);
+}
+#endif
 
 /**
  * QCOM specific sysfs group and nodes
@@ -5534,6 +6006,34 @@ static ssize_t crash_on_err_store(struct device *dev,
 
 static DEVICE_ATTR_RW(crash_on_err);
 
+static ssize_t link_failed_recovery_show(struct device *dev,
+			struct device_attribute *attr, char *buf)
+{
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", link_failed_recovery);
+}
+
+static ssize_t link_failed_recovery_store(struct device *dev,
+			struct device_attribute *attr,
+			const char *buf, size_t count)
+{
+	bool v;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EACCES;
+
+	if (kstrtobool(buf, &v))
+		return -EINVAL;
+
+	link_failed_recovery = v;
+	link_startup_life_time = ULONG_MAX;
+
+	return count;
+}
+
+
+static DEVICE_ATTR_RW(link_failed_recovery);
+
 static ssize_t hibern8_count_show(struct device *dev,
 			struct device_attribute *attr, char *buf)
 {
@@ -5683,6 +6183,7 @@ static struct attribute *ufs_qcom_sysfs_attrs[] = {
 	&dev_attr_err_count.attr,
 	&dev_attr_dbg_state.attr,
 	&dev_attr_crash_on_err.attr,
+	&dev_attr_link_failed_recovery.attr,
 	&dev_attr_hibern8_count.attr,
 	&dev_attr_ber_th_exceeded.attr,
 	&dev_attr_irq_affinity_support.attr,
@@ -6024,6 +6525,13 @@ static int ufs_qcom_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, err, "ufshcd_pltfrm_init() failed\n");
 
 	ufs_qcom_register_hooks();
+#if defined(CONFIG_UFSFEATURE) || defined(CONFIG_UFS31_FEATURE)
+	/* Register hook for Samsung feature */
+	ufs_samsung_register_hooks();
+#if defined(CONFIG_UFS31_FEATURE)
+	ufs_host_exception_event_hook(platform_get_drvdata(pdev));
+#endif
+#endif
 	return err;
 }
 
@@ -6058,7 +6566,9 @@ static int ufs_qcom_remove(struct platform_device *pdev)
 	if (msm_minidump_enabled())
 		atomic_notifier_chain_unregister(&panic_notifier_list,
 				&host->ufs_qcom_panic_nb);
-
+#if defined(CONFIG_UFS31_FEATURE)
+	ufsf_remove(ufs_qcom_get_ufsf(hba));
+#endif
 	ufshcd_remove(hba);
 	platform_msi_domain_free_irqs(hba->dev);
 	return 0;

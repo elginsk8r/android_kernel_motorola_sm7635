@@ -19,6 +19,13 @@ DEFAULT_MSM_EXTENSIONS_SRC = "../msm-kernel/msm_kernel_extensions.bzl"
 DEFAULT_ABL_EXTENSIONS_SRC = "../bootable/bootloader/edk2/abl_extensions.bzl"
 DEFAULT_OUT_DIR = "{workspace}/out/msm-kernel-{target}-{variant}"
 
+CURR_DIR = os.getcwd()
+DEFAULT_CACHE_DIR = os.path.join(CURR_DIR, 'kernel_platform/out/bazel/output_user_root')
+if not os.path.exists(DEFAULT_CACHE_DIR):
+   os.makedirs(DEFAULT_CACHE_DIR)
+
+os.environ['TEST_TMPDIR'] = DEFAULT_CACHE_DIR
+
 class Target:
     def __init__(self, workspace, target, variant, bazel_label, out_dir=None):
         self.workspace = workspace
@@ -53,8 +60,7 @@ class Target:
 
 class BazelBuilder:
     """Helper class for building with Bazel"""
-
-    def __init__(self, target_list, skip_list, out_dir, dry_run, target_build_variant, user_opts):
+    def __init__(self, target_list, skip_list, out_dir, dry_run, target_build_variant, user_opts, abl_only):
         self.workspace = os.path.realpath(
             os.path.join(os.path.dirname(os.path.realpath(__file__)), "..")
         )
@@ -76,6 +82,7 @@ class BazelBuilder:
         self.dry_run = dry_run
         self.target_build_variant = target_build_variant
         self.user_opts = user_opts
+        self.abl_only = abl_only
         self.process_list = []
         if len(self.target_list) > 1 and out_dir:
             logging.error("cannot specify multiple targets with one out dir")
@@ -176,7 +183,9 @@ class BazelBuilder:
             for label in label_list:
                 if any((skip_re.match(label) for skip_re in skip_list_re)):
                     continue
-
+                if self.abl_only and re.search(r"_abl_dist", label) is None:
+                    logging.info("force to skip target label: [%s]" , label)
+                    continue
                 if v == "ALL":
                     real_variant = re.search(
                         r"//{}:{}_([^_]+)_".format(self.kernel_dir, t), label
@@ -366,6 +375,12 @@ def main():
         help="Run menuconfig for <target>-<variant> and exit without building",
     )
     parser.add_argument(
+        "-a",
+        "--abl_only",
+        action="store_true",
+        help="only build abl target and skip all other non abl targets",
+    )
+    parser.add_argument(
         "-d",
         "--dry-run",
         action="store_true",
@@ -386,7 +401,7 @@ def main():
 
     args.skip.extend(DEFAULT_SKIP_LIST)
 
-    builder = BazelBuilder(args.target, args.skip, args.out_dir, args.dry_run, args.target_build_variant, user_opts)
+    builder = BazelBuilder(args.target, args.skip, args.out_dir, args.dry_run, args.target_build_variant, user_opts, args.abl_only)
     try:
         if args.menuconfig:
             builder.run_menuconfig()

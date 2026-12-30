@@ -106,6 +106,22 @@ static struct syscore_ops walt_syscore_ops = {
 	.suspend	= walt_suspend
 };
 
+#if IS_ENABLED(CONFIG_SCHED_MOTO_UNFAIR)
+// Moto huangzq2
+int moto_sched_enabled = 0;
+int set_moto_sched_enabled(int enable) {
+	moto_sched_enabled = enable;
+	return 0;
+}
+EXPORT_SYMBOL(set_moto_sched_enabled);
+
+struct msched_ops *moto_sched_ops = NULL;
+void set_moto_sched_ops(struct msched_ops *ops) {
+	moto_sched_ops = ops;
+}
+EXPORT_SYMBOL_GPL(set_moto_sched_ops);
+#endif
+
 /*
  *@boost:should be 0,1,2.
  *@period:boost time based on ms units.
@@ -2361,12 +2377,22 @@ static void walt_update_task_ravg(struct task_struct *p, struct rq *rq, int even
 	if (!wrq->window_start || wts->mark_start == wallclock)
 		return;
 
-	if (unlikely(!raw_spin_is_locked(&rq->__lock)))
-		WALT_BUG(WALT_BUG_WALT, p,
-			"on CPU%d: %s task %s(%d) unlocked access for cpu=%d suspende=%d last_clk=%llu stack[%pS <== %pS <== %pS]\n",
-			raw_smp_processor_id(), __func__, p->comm, p->pid, rq->cpu,
-			walt_clock_suspended, sched_clock_last,
-			(void *)CALLER_ADDR0, (void *)CALLER_ADDR1, (void *)CALLER_ADDR2);
+	if (unlikely(!raw_spin_is_locked(&rq->__lock))) {
+		smp_mb();
+		if (unlikely(!raw_spin_is_locked(&rq->__lock)))
+#if 0
+			WALT_BUG(WALT_BUG_WALT, p,
+				"on CPU%d: %s task %s(%d) unlocked access for cpu=%d suspende=%d last_clk=%llu stack[%pS <== %pS <== %pS]\n",
+				raw_smp_processor_id(), __func__, p->comm, p->pid, rq->cpu,
+				walt_clock_suspended, sched_clock_last,
+				(void *)CALLER_ADDR0, (void *)CALLER_ADDR1, (void *)CALLER_ADDR2);
+#else
+			pr_err("on CPU%d: %s task %s(%d) unlocked access for cpu=%d suspende=%d last_clk=%llu stack[%pS <== %pS <== %pS]\n",
+				raw_smp_processor_id(), __func__, p->comm, p->pid, rq->cpu,
+				walt_clock_suspended, sched_clock_last,
+				(void *)CALLER_ADDR0, (void *)CALLER_ADDR1, (void *)CALLER_ADDR2);
+#endif
+	}
 
 	walt_lockdep_assert_rq(rq, p);
 
@@ -4278,14 +4304,26 @@ static inline void __walt_irq_work_locked(bool is_migration, bool is_asym_migrat
 			if (rq->curr) {
 				/* only update ravg for locked cpus */
 				if (cpumask_intersects(lock_cpus, &cluster->cpus)) {
-					if (unlikely(!raw_spin_is_locked(&rq->__lock)))
-						WALT_BUG(WALT_BUG_WALT, NULL,
-						"WALT-BUG %s unlocked cpu=%d is_migration=%d is_asym_migration=%d is_shared_rail_migration=%d lock_cpus=%*pbl suspended=%d last_clk=%llu stack[%pS <= %pS <= %pS]\n",
-						__func__, rq->cpu, is_migration, is_asym_migration,
-						is_shared_rail_migration,
-						cpumask_pr_args(lock_cpus), walt_clock_suspended,
-						sched_clock_last, (void *)CALLER_ADDR0,
-						(void *)CALLER_ADDR1, (void *)CALLER_ADDR2);
+					if (unlikely(!raw_spin_is_locked(&rq->__lock))) {
+						smp_mb();
+						if (unlikely(!raw_spin_is_locked(&rq->__lock)))
+#if 0
+							WALT_BUG(WALT_BUG_WALT, NULL,
+							"WALT-BUG %s unlocked cpu=%d is_migration=%d is_asym_migration=%d is_shared_rail_migration=%d lock_cpus=%*pbl suspended=%d last_clk=%llu stack[%pS <= %pS <= %pS]\n",
+							__func__, rq->cpu, is_migration, is_asym_migration,
+							is_shared_rail_migration,
+							cpumask_pr_args(lock_cpus), walt_clock_suspended,
+							sched_clock_last, (void *)CALLER_ADDR0,
+							(void *)CALLER_ADDR1, (void *)CALLER_ADDR2);
+#else
+							pr_err("WALT-BUG %s unlocked cpu=%d is_migration=%d is_asym_migration=%d is_shared_rail_migration=%d lock_cpus=%*pbl suspended=%d last_clk=%llu stack[%pS <= %pS <= %pS]\n",
+							__func__, rq->cpu, is_migration, is_asym_migration,
+							is_shared_rail_migration,
+							cpumask_pr_args(lock_cpus), walt_clock_suspended,
+							sched_clock_last, (void *)CALLER_ADDR0,
+							(void *)CALLER_ADDR1, (void *)CALLER_ADDR2);
+#endif
+					}
 					walt_update_task_ravg(rq->curr, rq,
 							      TASK_UPDATE, wc, 0);
 					account_load_subtractions(rq);
@@ -5308,8 +5346,14 @@ static void walt_do_sched_yield(void *unused, struct rq *rq)
 		return;
 
 	walt_lockdep_assert_rq(rq, NULL);
+#if IS_ENABLED(CONFIG_SCHED_MOTO_UNFAIR)
+	// Moto wangwang: don't deactivate mvp tasks when moto_sched enabled.
+	if (unlikely(!moto_sched_enabled) && !list_empty(&wts->mvp_list) && wts->mvp_list.next)
+		walt_cfs_deactivate_mvp_task(rq, curr, 3); // Moto huangzq2: debugging enhancement.
+#else
 	if (!list_empty(&wts->mvp_list) && wts->mvp_list.next)
 		walt_cfs_deactivate_mvp_task(rq, curr);
+#endif
 
 	if (per_cpu(rt_task_arrival_time, cpu_of(rq)))
 		per_cpu(rt_task_arrival_time, cpu_of(rq)) = 0;
@@ -5530,7 +5574,9 @@ static void walt_init(struct work_struct *work)
 	walt_rt_init();
 	walt_cfs_init();
 	walt_halt_init();
+#if !IS_ENABLED(CONFIG_SCHED_MOTO_UNFAIR)
 	walt_mvp_lock_ordering_init();
+#endif
 
 	wait_for_completion_interruptible(&tick_sched_clock_completion);
 

@@ -1,6 +1,7 @@
 load(":image_opts.bzl", "boot_image_opts")
 load(":msm_kernel_la.bzl", "define_msm_la")
 load(":target_variants.bzl", "la_variants")
+load(":moto_product.bzl", "mmi_product_name")
 
 target_name = "pineapple"
 
@@ -264,6 +265,7 @@ def define_pineapple():
         "drivers/usb/phy/phy-qcom-emu.ko",
         "drivers/usb/redriver/nb7vpq904m.ko",
         "drivers/usb/redriver/redriver.ko",
+        "drivers/usb/redriver/ps5169.ko",
         "drivers/usb/repeater/repeater.ko",
         "drivers/usb/repeater/repeater-qti-pmic-eusb2.ko",
         "drivers/usb/typec/ucsi/ucsi_glink.ko",
@@ -295,17 +297,32 @@ def define_pineapple():
 
     _pineapple_consolidate_in_tree_modules = _pineapple_in_tree_modules + [
         # keep sorted
-        "drivers/cpuidle/governors/qcom_simple_lpm.ko",
-        "drivers/hwtracing/coresight/coresight-etm4x.ko",
-        "drivers/misc/lkdtm/lkdtm.ko",
+        #"drivers/cpuidle/governors/qcom_simple_lpm.ko",
+        #"drivers/misc/lkdtm/lkdtm.ko",
         "drivers/usb/misc/ehset.ko",
         "drivers/usb/misc/lvstest.ko",
-        "kernel/locking/locktorture.ko",
-        "kernel/rcu/rcutorture.ko",
-        "kernel/torture.ko",
-        "lib/atomic64_test.ko",
-        "lib/test_user_copy.ko",
+        #"kernel/locking/locktorture.ko",
+        "kernel/power/user_sysfs_private.ko",
+        #"kernel/rcu/rcutorture.ko",
+        #"kernel/torture.ko",
+        #"lib/atomic64_test.ko",
+        #"lib/test_user_copy.ko",
     ]
+
+    _pineapple_moto_in_tree_modules = {
+        "arcf": [
+        # keep sorted
+        ],
+        "arcfox": [
+        # keep sorted
+        ],
+        "ctwo": [
+        # keep sorted
+        ],
+        "ctwov": [
+        # keep sorted
+        ],
+    }
 
     kernel_vendor_cmdline_extras = [
         # do not sort
@@ -326,10 +343,15 @@ def define_pineapple():
             kernel_vendor_cmdline_extras += ["nosoftlockup"]
             board_bootconfig_extras += ["androidboot.console=0"]
 
+        moto_in_tree_modules = [ ]
+        for p, v in _pineapple_moto_in_tree_modules.items():
+             if p == mmi_product_name:
+                moto_in_tree_modules = v
+
         define_msm_la(
             msm_target = target_name,
             variant = variant,
-            in_tree_module_list = mod_list,
+            in_tree_module_list = mod_list + moto_in_tree_modules,
             boot_image_opts = boot_image_opts(
                 kernel_vendor_cmdline_extras = kernel_vendor_cmdline_extras,
                 board_kernel_cmdline_extras = board_kernel_cmdline_extras,

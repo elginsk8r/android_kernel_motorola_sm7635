@@ -958,6 +958,71 @@ TRACE_EVENT(walt_lb_cpu_util,
 		__entry->cpu_util, __entry->capacity_orig)
 );
 
+#if IS_ENABLED(CONFIG_SCHED_MOTO_UNFAIR)
+TRACE_EVENT(sched_cpu_util,
+
+	TP_PROTO(int cpu, struct cpumask *lowest_mask),
+
+	TP_ARGS(cpu, lowest_mask),
+
+	TP_STRUCT__entry(
+		__field(unsigned int,	cpu)
+		__field(unsigned int,	nr_running)
+		__field(long,		cpu_util)
+		__field(long,		cpu_util_cum)
+		__field(unsigned long,	capacity_curr)
+		__field(unsigned long,	capacity)
+		__field(unsigned long,	capacity_orig)
+		__field(unsigned int,	idle_exit_latency)
+		__field(u64,		irqload)
+		__field(int,		online)
+		__field(int,		inactive)
+		__field(int,		halted)
+		__field(int,		reserved)
+		__field(int,		high_irq_load)
+		__field(unsigned int,	nr_rtg_high_prio_tasks)
+		__field(u64,	prs_gprs)
+		__field(unsigned int,	lowest_mask)
+		__field(unsigned long,	thermal_pressure)
+		__field(unsigned int,	walt_mvp_taks)
+	),
+
+	TP_fast_assign(
+		struct walt_rq *wrq = &per_cpu(walt_rq, cpu);
+		__entry->cpu		= cpu;
+		__entry->nr_running	= cpu_rq(cpu)->nr_running;
+		__entry->cpu_util	= cpu_util(cpu);
+		__entry->cpu_util_cum	= cpu_util_cum(cpu);
+		__entry->capacity_curr	= capacity_curr_of(cpu);
+		__entry->capacity	= capacity_of(cpu);
+		__entry->capacity_orig	= capacity_orig_of(cpu);
+		__entry->idle_exit_latency	= walt_get_idle_exit_latency(cpu_rq(cpu));
+		__entry->irqload		= sched_irqload(cpu);
+		__entry->online			= cpu_online(cpu);
+		__entry->inactive		= !cpu_active(cpu);
+		__entry->halted			= (cpu_halted(cpu)<<1) + cpu_partial_halted(cpu);
+		__entry->reserved		= is_reserved(cpu);
+		__entry->high_irq_load		= sched_cpu_high_irqload(cpu);
+		__entry->nr_rtg_high_prio_tasks	= walt_nr_rtg_high_prio(cpu);
+		__entry->prs_gprs	= wrq->prev_runnable_sum + wrq->grp_time.prev_runnable_sum;
+		if (!lowest_mask)
+			__entry->lowest_mask	= 0;
+		else
+			__entry->lowest_mask	= cpumask_bits(lowest_mask)[0];
+		__entry->thermal_pressure	= arch_scale_thermal_pressure(cpu);
+		__entry->walt_mvp_taks = walt_mvp_taks(cpu);
+	),
+
+	TP_printk("cpu=%d nr_running=%d cpu_util=%ld cpu_util_cum=%ld capacity_curr=%lu capacity=%lu capacity_orig=%lu idle_exit_latency=%u irqload=%llu online=%u, inactive=%u, halted=%u, reserved=%u, high_irq_load=%u nr_rtg_hp=%u prs_gprs=%llu lowest_mask=0x%x thermal_pressure=%llu nr_mvp=%u",
+		__entry->cpu, __entry->nr_running, __entry->cpu_util,
+		__entry->cpu_util_cum, __entry->capacity_curr,
+		__entry->capacity, __entry->capacity_orig,
+		__entry->idle_exit_latency, __entry->irqload, __entry->online,
+		__entry->inactive, __entry->halted, __entry->reserved, __entry->high_irq_load,
+		__entry->nr_rtg_high_prio_tasks, __entry->prs_gprs,
+		__entry->lowest_mask, __entry->thermal_pressure, __entry->walt_mvp_taks)
+);
+#else
 TRACE_EVENT(sched_cpu_util,
 
 	TP_PROTO(int cpu, struct cpumask *lowest_mask),
@@ -1019,6 +1084,7 @@ TRACE_EVENT(sched_cpu_util,
 		__entry->nr_rtg_high_prio_tasks, __entry->prs_gprs,
 		__entry->lowest_mask, __entry->thermal_pressure)
 );
+#endif
 
 TRACE_EVENT(sched_compute_energy,
 
@@ -1121,6 +1187,100 @@ TRACE_EVENT(sched_select_task_rt,
 	TP_printk("pid=%d comm=%s fastpath=%u best_cpu=%d reduce_mask=0x%x lowest_mask=0x%x",
 		__entry->pid, __entry->comm, __entry->fastpath, __entry->new_cpu,
 		__entry->reduce_mask, __entry->lowest_mask)
+);
+TRACE_EVENT(sched_choose_backup_cpu_rt,
+
+	TP_PROTO(int cpu, unsigned long cap, long  over, int nr, int bkcpu, long  bkover, int bknr, int cpu_normalized, int backupnormalized),
+
+	TP_ARGS(cpu, cap, over, nr, bkcpu, bkover, bknr, cpu_normalized, backupnormalized),
+
+	TP_STRUCT__entry(
+		__field(int,				cpu)
+		__field(unsigned long,		cap)
+		__field(long,				over)
+		__field(int,				nr)
+		__field(int,				bkcpu)
+		__field(long,				bkover)
+		__field(int,				bknr)
+		__field(int,				cpu_normalized)
+		__field(int,				backupnormalized)
+	),
+
+	TP_fast_assign(
+		__entry->cpu						= cpu;
+		__entry->cap						= cap;
+		__entry->over						= over;
+		__entry->nr							= nr;
+		__entry->bkcpu						= bkcpu;
+		__entry->bkover						= bkover;
+		__entry->bknr						= bknr;
+		__entry->cpu_normalized				= cpu_normalized;
+		__entry->backupnormalized			= backupnormalized;
+	),
+
+	TP_printk("cpu=%d cap=%lu over=%ld nr=%d backcpu=%d backover=%ld bknr=%d normalized=%d bnormalized=%d",
+			__entry->cpu, __entry->cap, __entry->over, __entry->nr,
+			__entry->bkcpu, __entry->bkover, __entry->bknr,
+			__entry->cpu_normalized, __entry->backupnormalized)
+);
+
+TRACE_EVENT(sched_select_energy_cpu_rt,
+
+	TP_PROTO(int order, int end, int cluster, int target, int backup, int strict_cpuover, unsigned long task_util),
+
+	TP_ARGS(order, end, cluster, target, backup, strict_cpuover, task_util),
+
+	TP_STRUCT__entry(
+		__field(int,				order)
+		__field(int,				end)
+		__field(int,				cluster)
+		__field(int,				target)
+		__field(int,				backup)
+		__field(int,				strict_cpuover)
+		__field(unsigned long,		task_util)
+	),
+
+	TP_fast_assign(
+		__entry->order				= order;
+		__entry->end				= end;
+		__entry->cluster			= cluster;
+		__entry->target				= target;
+		__entry->backup				= backup;
+		__entry->strict_cpuover		= strict_cpuover;
+		__entry->task_util			= task_util;
+	),
+
+	TP_printk("order=%d end=%d cluster=%d target=%d backup=%d strict_cpuover=%d tutil=%u",
+			__entry->order, __entry->end, __entry->cluster, __entry->target,
+			__entry->backup, __entry->strict_cpuover, __entry->task_util)
+);
+
+TRACE_EVENT(sched_normalized_compare_rt,
+
+	TP_PROTO(int cpu, long overcurr, int normalizedcurr, int backup_cpu, long overback, int normalizedback),
+
+	TP_ARGS(cpu, overcurr, normalizedcurr, backup_cpu, overback, normalizedback),
+
+	TP_STRUCT__entry(
+		__field(int,				cpu)
+		__field(long,				overcurr)
+		__field(int,				normalizedcurr)
+		__field(int,				backup_cpu)
+		__field(long,				overback)
+		__field(int,				normalizedback)
+	),
+
+	TP_fast_assign(
+		__entry->cpu					= cpu;
+		__entry->overcurr				= overcurr;
+		__entry->normalizedcurr			= normalizedcurr;
+		__entry->backup_cpu				= backup_cpu;
+		__entry->overback				= overback;
+		__entry->normalizedback			= normalizedback;
+	),
+
+	TP_printk("cpu=%d overcurr=%ld normalizedcurr=%d backup_cpu=%d overback=%ld normalizedback=%d",
+			__entry->cpu, __entry->overcurr, __entry->normalizedcurr, __entry->backup_cpu, __entry->overback, __entry->normalizedback)
 );
 
 TRACE_EVENT(sched_rt_find_lowest_rq,
@@ -1237,6 +1397,69 @@ TRACE_EVENT(sched_task_util,
 /*
  * Tracepoint for find_best_target
  */
+#if IS_ENABLED(CONFIG_SCHED_MOTO_UNFAIR)
+TRACE_EVENT(sched_find_best_target,
+
+	TP_PROTO(struct task_struct *tsk,
+		 unsigned long min_util, int start_cpu,
+		 unsigned long candidates,
+		 int most_spare_cap,
+		 int order_index, int end_index,
+		 int skip, bool running,
+		 int most_spare_rq_cpu, int least_mvp_cpu, int mvp_prio),
+
+	TP_ARGS(tsk, min_util, start_cpu, candidates,
+		most_spare_cap,
+		order_index, end_index, skip, running,
+		most_spare_rq_cpu, least_mvp_cpu, mvp_prio),
+
+	TP_STRUCT__entry(
+		__array(char,		comm, TASK_COMM_LEN)
+		__field(pid_t,		pid)
+		__field(unsigned long,	min_util)
+		__field(int,		start_cpu)
+		__field(unsigned long,	candidates)
+		__field(int,		most_spare_cap)
+		__field(int,		order_index)
+		__field(int,		end_index)
+		__field(int,		skip)
+		__field(bool,		running)
+		__field(int,		most_spare_rq_cpu)
+		__field(int,		least_mvp_cpu)
+		__field(int,		mvp_prio)
+		),
+
+	TP_fast_assign(
+		memcpy(__entry->comm, tsk->comm, TASK_COMM_LEN);
+		__entry->pid		= tsk->pid;
+		__entry->min_util	= min_util;
+		__entry->start_cpu	= start_cpu;
+		__entry->candidates	= candidates;
+		__entry->most_spare_cap = most_spare_cap;
+		__entry->order_index	= order_index;
+		__entry->end_index	= end_index;
+		__entry->skip		= skip;
+		__entry->running	= running;
+		__entry->most_spare_rq_cpu	= most_spare_rq_cpu;
+		__entry->least_mvp_cpu	= least_mvp_cpu;
+		__entry->mvp_prio	= mvp_prio;
+		),
+
+	TP_printk("pid=%d comm=%s start_cpu=%d candidates=%#lx most_spare_cap=%d order_index=%d end_index=%d skip=%d running=%d min_util=%lu spare_rq_cpu=%d least_mvp_cpu=%d mvp_prio=%d",
+		  __entry->pid, __entry->comm,
+		  __entry->start_cpu,
+		  __entry->candidates,
+		  __entry->most_spare_cap,
+		  __entry->order_index,
+		  __entry->end_index,
+		  __entry->skip,
+		  __entry->running,
+		  __entry->min_util,
+		  __entry->most_spare_rq_cpu,
+		  __entry->least_mvp_cpu,
+		  __entry->mvp_prio)
+);
+#else
 TRACE_EVENT(sched_find_best_target,
 
 	TP_PROTO(struct task_struct *tsk,
@@ -1295,6 +1518,7 @@ TRACE_EVENT(sched_find_best_target,
 		  __entry->most_spare_rq_cpu,
 		  __entry->cpu_rq_runnable_cnt)
 );
+#endif
 
 TRACE_EVENT(sched_enq_deq_task,
 
@@ -1406,6 +1630,57 @@ DEFINE_EVENT(walt_cfs_mvp_task_template, walt_cfs_mvp_pick_next,
 	     TP_PROTO(struct task_struct *p, struct walt_task_struct *wts, unsigned int limit),
 	     TP_ARGS(p, wts, limit));
 
+#if IS_ENABLED(CONFIG_SCHED_MOTO_UNFAIR)
+// Moto wangwang: add more trace for debugging.
+DECLARE_EVENT_CLASS(walt_cfs_mvp_task_template2,
+
+	TP_PROTO(struct task_struct *p, struct walt_task_struct *wts, unsigned int limit, struct task_struct *p2, struct walt_task_struct *wts2),
+
+	TP_ARGS(p, wts, limit, p2, wts2),
+
+	TP_STRUCT__entry(
+		__array(char,		comm,	TASK_COMM_LEN)
+		__field(pid_t,		pid)
+		__field(int,		prio)
+		__field(int,		mvp_prio)
+		__field(int,		cpu)
+		__field(u64,		exec)
+		__field(unsigned int,	limit)
+		__field(pid_t, 		pid2)
+		__field(int,		prio2)
+		__field(int,		mvp_prio2)
+	),
+
+	TP_fast_assign(
+		memcpy(__entry->comm, p->comm, TASK_COMM_LEN);
+		__entry->pid		= p->pid;
+		__entry->prio		= p->prio;
+		__entry->mvp_prio	= wts->mvp_prio;
+		__entry->cpu		= task_cpu(p);
+		__entry->exec		= wts->total_exec;
+		__entry->limit		= limit;
+		__entry->pid2		= p2->pid;
+		__entry->prio2		= p2->prio;
+		__entry->mvp_prio2 	= wts2->mvp_prio;
+	),
+
+	TP_printk("comm=%s pid=%d prio=%d mvp_prio=%d cpu=%d exec=%llu limit=%u pid2=%d prio2=%d, mvp_prio2=%d",
+		__entry->comm, __entry->pid, __entry->prio,
+		__entry->mvp_prio, __entry->cpu, __entry->exec,
+		__entry->limit,
+		__entry->pid2, __entry->prio2, __entry->mvp_prio2)
+);
+
+/* called upon when MVP (current) is not preempted by waking task */
+DEFINE_EVENT(walt_cfs_mvp_task_template2, walt_cfs_mvp_wakeup_nopreempt,
+	     TP_PROTO(struct task_struct *p, struct walt_task_struct *wts, unsigned int limit, struct task_struct *p2, struct walt_task_struct *wts2),
+	     TP_ARGS(p, wts, limit, p2, wts2));
+
+/* called upon when MVP (waking task) preempts the current */
+DEFINE_EVENT(walt_cfs_mvp_task_template2, walt_cfs_mvp_wakeup_preempt,
+	     TP_PROTO(struct task_struct *p, struct walt_task_struct *wts, unsigned int limit, struct task_struct *p2, struct walt_task_struct *wts2),
+	     TP_ARGS(p, wts, limit, p2, wts2));
+#else
 /* called upon when MVP (current) is not preempted by waking task */
 DEFINE_EVENT(walt_cfs_mvp_task_template, walt_cfs_mvp_wakeup_nopreempt,
 	     TP_PROTO(struct task_struct *p, struct walt_task_struct *wts, unsigned int limit),
@@ -1415,6 +1690,7 @@ DEFINE_EVENT(walt_cfs_mvp_task_template, walt_cfs_mvp_wakeup_nopreempt,
 DEFINE_EVENT(walt_cfs_mvp_task_template, walt_cfs_mvp_wakeup_preempt,
 	     TP_PROTO(struct task_struct *p, struct walt_task_struct *wts, unsigned int limit),
 	     TP_ARGS(p, wts, limit));
+#endif
 
 #define SPAN_SIZE	(NR_CPUS/4)
 
